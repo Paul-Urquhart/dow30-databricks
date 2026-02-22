@@ -1,4 +1,18 @@
 # Databricks notebook source
+# create a text widget called env with default value dev
+dbutils.widgets.text("env", "dev")
+env = dbutils.widgets.get("env")
+print(f"Running in {env} environment")
+
+# COMMAND ----------
+
+if env == "prod":
+    target_schema = "dow30.default"
+else:
+    target_schema = "dow30.dev"
+
+# COMMAND ----------
+
 # MAGIC %pip install yfinance
 
 # COMMAND ----------
@@ -6,7 +20,7 @@
 import yfinance as yf
 from datetime import date, timedelta
 import pandas as pd
-from pyspark.sql.functions import current_timestamp, to_date
+from pyspark.sql.functions import current_timestamp, to_date, concat_ws, sha2, col, round
 
 # COMMAND ----------
 
@@ -44,6 +58,7 @@ dow_symbols = ['AAPL',
 
 # COMMAND ----------
 
+# get data
 today = date.today()
 start = today - timedelta(days= 90)
 
@@ -55,6 +70,7 @@ data = yf.download(tickers=dow_symbols,
 
 # COMMAND ----------
 
+# reshape data
 records = []
 
 for symbol in dow_symbols:
@@ -65,13 +81,33 @@ for symbol in dow_symbols:
 
 ydf = pd.concat(records, ignore_index = True)
 
-ydf = spark.createDataFrame(ydf)
 
-ydf = ydf.withColumn("ingestion_ts", current_timestamp()).\
-    withColumn("date", to_date(ydf["Date"])).\
-        dropDuplicates(["symbol", "date"]).\
-            withColumnRenamed('Adj Close', 'adj_close')
 
 # COMMAND ----------
 
-ydf.write.mode("overwrite").option('overwriteSchema', 'true').saveAsTable("dow30.default.bronze")
+# create the spark dataframe
+ydf = ydf.rename(columns={'Adj Close': 'adj_close'})
+ydf = spark.createDataFrame(ydf)
+
+# COMMAND ----------
+
+# create bronze dataframe
+bronze_df = ydf.select(to_date("Date").alias('date'), "symbol", "Open", "High", "Low", "Close", "adj_close", "Volume")
+
+# COMMAND ----------
+
+# drop duplicates, add ingestion timestamp and row hash
+bronze_df = bronze_df.dropDuplicates(["symbol", "date"]).\
+    withColumn("ingestion_ts", current_timestamp()).\
+    withColumn("row_hash", sha2(concat_ws("|", 
+        round(col('Open'), 5).cast('string'), 
+        round(col('High'), 5).cast('string'),
+        round(col('Low'), 5).cast('string'),
+        round(col('Close'), 5).cast('string'),
+        round(col('adj_close'), 5).cast('string'),
+        round(col('Volume'), 5).cast('string')
+        ), 256))
+
+# COMMAND ----------
+
+bronze_df.write.format('delta').mode("overwrite").option('overwriteSchema', 'true').saveAsTable(f"{target_schema}.bronze")

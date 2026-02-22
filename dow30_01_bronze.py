@@ -1,4 +1,23 @@
 # Databricks notebook source
+# create a text widget called env with default value dev
+# dbutils.widgets.text("env", "dev")
+# dbutils.widgets.remove("env")
+env = dbutils.widgets.get("env")
+print(f"Running in {env} environment")
+
+# COMMAND ----------
+
+if env == "prod":
+    target_schema = "dow30.default"
+else:
+    target_schema = "dow30.dev"
+
+
+print(f"Using schema: {target_schema}")
+
+
+# COMMAND ----------
+
 # MAGIC %pip install yfinance
 
 # COMMAND ----------
@@ -6,7 +25,7 @@
 import yfinance as yf
 from datetime import date, timedelta
 import pandas as pd
-from pyspark.sql.functions import current_timestamp, to_date
+from pyspark.sql.functions import current_timestamp, to_date, concat_ws, sha2, col, round
 
 # COMMAND ----------
 
@@ -51,7 +70,8 @@ latest_bronze = spark.sql("SELECT MAX(date) AS max_date FROM dow30.default.bronz
 
 # COMMAND ----------
 
-start = latest_bronze - timedelta(days= 3)
+# get data
+start = latest_bronze - timedelta(days= 3)  
 
 data = yf.download(tickers=dow_symbols,
                    start=start.isoformat(),
@@ -60,6 +80,7 @@ data = yf.download(tickers=dow_symbols,
 
 # COMMAND ----------
 
+# reshape data
 records = []
 
 for symbol in dow_symbols:
@@ -70,22 +91,42 @@ for symbol in dow_symbols:
 
 ydf = pd.concat(records, ignore_index = True)
 
+# COMMAND ----------
+
+# create the spark dataframe
+ydf = ydf.rename(columns={'Adj Close': 'adj_close'})
 ydf = spark.createDataFrame(ydf)
 
-ydf = ydf.withColumn("ingestion_ts", current_timestamp()).\
-    withColumn("date", to_date(ydf["Date"])).\
-        dropDuplicates(["symbol", "date"]).\
-        withColumnRenamed('Adj Close', 'adj_close')
+# COMMAND ----------
+
+# create bronze dataframe
+bronze_df = ydf.select(to_date("Date").alias('date'), "symbol", "Open", "High", "Low", "Close", "adj_close", "Volume")
 
 # COMMAND ----------
 
-ydf.createOrReplaceTempView("new_data")
+# drop duplicates, add ingestion timestamp and row hash
+bronze_df = bronze_df.dropDuplicates(["symbol", "date"]).\
+    withColumn("ingestion_ts", current_timestamp()).\
+    withColumn("row_hash", sha2(concat_ws("|", 
+        round(col('Open'), 5).cast('string'), 
+        round(col('High'), 5).cast('string'),
+        round(col('Low'), 5).cast('string'),
+        round(col('Close'), 5).cast('string'),
+        round(col('adj_close'), 5).cast('string'),
+        round(col('Volume'), 5).cast('string')
+        ), 256))
 
 # COMMAND ----------
 
-# MAGIC %sql
-# MAGIC MERGE INTO dow30.default.bronze AS b
-# MAGIC USING new_data AS n
-# MAGIC ON b.symbol = n.symbol AND b.date = n.date
-# MAGIC WHEN MATCHED THEN UPDATE SET *
-# MAGIC WHEN NOT MATCHED THEN INSERT *
+bronze_df.createOrReplaceTempView("new_data")
+
+# COMMAND ----------
+
+# Merge new data to bronze table
+
+spark.sql(f"""MERGE INTO {target_schema}.bronze AS b
+USING new_data AS n
+ON b.symbol = n.symbol AND b.date = n.date
+WHEN MATCHED AND b.row_hash <> n.row_hash THEN UPDATE SET *
+WHEN NOT MATCHED THEN INSERT *
+""")

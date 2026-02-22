@@ -45,7 +45,7 @@ The pipeline is implemented as a sequence of Databricks notebooks, each with a c
 
 - Performs a one-time historical load (last 90 days)
 - Ingests Dow 30 symbols from Yahoo Finance
-- Adds ingestion metadata
+- Adds ingestion metadata and row-based hashes
 - Writes raw data to a managed Delta table
 
 **Key concepts:**
@@ -61,7 +61,7 @@ The pipeline is implemented as a sequence of Databricks notebooks, each with a c
 - Runs daily after market close
 - Reads the latest available trading date from Bronze
 - Re-ingests a small rolling window to handle late-arriving data
-- Uses Delta Lake `MERGE` for idempotent upserts
+- Uses Delta Lake `MERGE` with row-based hashing for idempotent upserts
 
 **Key concepts:**
 - Watermark-based ingestion
